@@ -55,6 +55,7 @@ class OperationalFormatter(logging.Formatter):
             "total_rows",
             "successful_rows",
             "failed_rows",
+            "recovered_jobs",
         ):
             value = getattr(record, field, None)
             if value is not None:
@@ -78,8 +79,8 @@ async def request_id_middleware(
         try:
             response = await call_next(request)
         except Exception as exc:
-            # Handle here, while the request ID context is still set; the app-level
-            # handler runs outside this middleware after the context has been reset.
+            # The single handler for unhandled errors: it runs while the request ID
+            # context is still set, so the log line and response both carry the ID.
             logger.error(
                 "Unhandled application exception",
                 exc_info=exc,

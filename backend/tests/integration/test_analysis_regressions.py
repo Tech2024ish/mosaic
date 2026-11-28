@@ -40,6 +40,7 @@ from app.services.import_service import (
     create_import_job,
     fail_stale_imports,
     process_import_job,
+    retry_import_job,
 )
 
 SALES_HEADER = "SKU,Date,Qty,Price,Warehouse\n"
@@ -214,13 +215,24 @@ def test_cancelled_file_can_be_uploaded_again(env: Env) -> None:
 def test_stale_imports_are_failed_and_recent_ones_are_left_alone(env: Env) -> None:
     stale = env.submit(0, SALES_HEADER + "P-1,2026-01-02,1,10,JHB\n")
     recent = env.submit(0, SALES_HEADER + "P-2,2026-01-02,1,10,JHB\n")
-    stale.created_at = datetime.now(UTC) - timedelta(hours=3)
+    stale.updated_at = datetime.now(UTC) - timedelta(hours=3)
     env.db.commit()
 
     assert fail_stale_imports(env.db, timedelta(hours=1)) == 1
     env.db.expire_all()
     assert env.db.get(ImportJob, stale.id).status == ImportStatus.FAILED.value  # type: ignore[union-attr]
     assert env.db.get(ImportJob, recent.id).status == ImportStatus.PENDING.value  # type: ignore[union-attr]
+
+
+def test_retried_old_import_is_not_treated_as_stale(env: Env) -> None:
+    job = env.submit(0, SALES_HEADER + "P-1,2026-01-02,1,10,JHB\n")
+    job.status = ImportStatus.FAILED.value
+    job.created_at = job.updated_at = datetime.now(UTC) - timedelta(hours=3)
+    env.db.commit()
+
+    retried = retry_import_job(env.db, job, env.users[0].id)
+    assert retried.status == ImportStatus.PENDING.value
+    assert fail_stale_imports(env.db, timedelta(hours=1)) == 0
 
 
 def test_weekly_trend_keys_start_on_monday_like_postgresql(env: Env) -> None:
@@ -271,12 +283,29 @@ def test_google_sign_in_cannot_inherit_an_unverified_password(
 
 
 def test_rate_limiter_blocks_after_limit_and_recovers() -> None:
-    limiter = SlidingWindowLimiter(max_attempts=2, window_seconds=60)
-    assert limiter.check("login:1.2.3.4", now=0) is None
-    assert limiter.check("login:1.2.3.4", now=1) is None
-    assert limiter.check("login:1.2.3.4", now=2) == pytest.approx(58)
-    assert limiter.check("login:5.6.7.8", now=2) is None
-    assert limiter.check("login:1.2.3.4", now=61) is None
+    limiter = SlidingWindowLimiter(window_seconds=60)
+    assert limiter.check({"login:1.2.3.4": 2}, now=0) is None
+    assert limiter.check({"login:1.2.3.4": 2}, now=1) is None
+    assert limiter.check({"login:1.2.3.4": 2}, now=2) == pytest.approx(58)
+    assert limiter.check({"login:5.6.7.8": 2}, now=2) is None
+    assert limiter.check({"login:1.2.3.4": 2}, now=61) is None
+
+
+def test_rate_limiter_bounds_an_account_across_many_ips() -> None:
+    limiter = SlidingWindowLimiter(window_seconds=60)
+    for ip in range(3):
+        assert limiter.check({"login:subject:victim": 3, f"login:ip:{ip}": 100}, now=ip) is None
+    blocked = limiter.check({"login:subject:victim": 3, "login:ip:new": 100}, now=5)
+    assert blocked == pytest.approx(55)
+    # A rejected attempt is not charged to the other bucket.
+    assert limiter.check({"login:ip:new": 1}, now=5) is None
+
+
+def test_rate_limiter_memory_is_bounded() -> None:
+    limiter = SlidingWindowLimiter(window_seconds=60, max_keys=50)
+    for index in range(500):
+        limiter.check({f"login:subject:user{index}": 1}, now=0)
+    assert len(limiter) == 50
 
 
 def test_unhandled_errors_return_request_id() -> None:
@@ -302,6 +331,10 @@ def test_spreadsheet_formulas_are_neutralized() -> None:
     assert spreadsheet_safe("@SUM(A1)") == "'@SUM(A1)"
     assert spreadsheet_safe("Widget") == "Widget"
     assert spreadsheet_safe(-5) == -5
+    assert spreadsheet_safe("-12.5") == "-12.5"
+    assert spreadsheet_safe("+44 20 7946 0000") == "+44 20 7946 0000"
+    assert spreadsheet_safe("-X1") == "'-X1"
+    assert spreadsheet_safe("+1+cmd|' /C calc'!A0") == "'+1+cmd|' /C calc'!A0"
 
 
 def test_canonical_decimals_match_database_scale() -> None:

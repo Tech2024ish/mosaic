@@ -3,6 +3,7 @@ import os
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test.db")
 # The suite logs in many accounts from one test client; rate limiting has its own tests.
 os.environ.setdefault("AUTH_RATE_LIMIT_ATTEMPTS", "100000")
+os.environ.setdefault("AUTH_RATE_LIMIT_IP_ATTEMPTS", "100000")
 
 from datetime import UTC, datetime
 

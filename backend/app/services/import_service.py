@@ -8,7 +8,7 @@ from typing import Any, cast
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.session import sessionmaker
 
@@ -164,6 +164,47 @@ def finish_processing_attempt(
 
 CANCELLATION_CHECK_INTERVAL = 100
 FINGERPRINT_LOOKUP_BATCH = 1000
+HEARTBEAT_INTERVAL = timedelta(minutes=1)
+
+
+class _Heartbeat:
+    """Refresh a running job's ``updated_at`` so startup recovery leaves it alone.
+
+    Import work runs in one long transaction, so the heartbeat commits through its own
+    short session. SQLite allows only one writer and the import transaction already
+    holds the write lock, so the heartbeat is skipped there (SQLite is development-only).
+    """
+
+    def __init__(
+        self, session_factory: sessionmaker[Session], job_id: uuid.UUID, enabled: bool
+    ) -> None:
+        self._session_factory = session_factory
+        self._job_id = job_id
+        self._enabled = enabled
+        self._last = datetime.now(UTC)
+
+    def beat(self) -> None:
+        now = datetime.now(UTC)
+        if not self._enabled or now - self._last < HEARTBEAT_INTERVAL:
+            return
+        self._last = now
+        try:
+            with self._session_factory() as db:
+                db.execute(
+                    update(ImportJob)
+                    .where(
+                        ImportJob.id == self._job_id,
+                        ImportJob.status == ImportStatus.PROCESSING.value,
+                    )
+                    .values(updated_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                db.commit()
+        except SQLAlchemyError:
+            logger.warning(
+                "Import heartbeat failed",
+                extra={"import_id": str(self._job_id), "event_name": "import_heartbeat_failed"},
+            )
 
 
 def _is_cancelled(db: Session, job_id: uuid.UUID) -> bool:
@@ -310,8 +351,11 @@ def process_import_job(
         db.refresh(job)
         record_import_event(db, job, ImportEventType.PROCESSING_STARTED)
         attempt_id = start_processing_attempt(db, job, started)
+        heartbeat = _Heartbeat(
+            session_factory, job.id, enabled=db.get_bind().dialect.name != "sqlite"
+        )
         if job.dataset_type != DatasetType.SALES_HISTORY.value:
-            _process_master_import(db, job, storage, attempt_id, started)
+            _process_master_import(db, job, storage, attempt_id, started, heartbeat)
             return
         parser, required_columns, aliases = get_dataset_parser(job.dataset_type)
         valid_rows: list[NormalizedSale] = []
@@ -320,9 +364,11 @@ def process_import_job(
         with storage.open(job.storage_key) as stream:
             for parsed in parser(stream, required_columns, aliases):
                 total += 1
-                if total % CANCELLATION_CHECK_INTERVAL == 0 and _is_cancelled(db, job.id):
-                    _abandon_cancelled(db, job, attempt_id, started)
-                    return
+                if total % CANCELLATION_CHECK_INTERVAL == 0:
+                    heartbeat.beat()
+                    if _is_cancelled(db, job.id):
+                        _abandon_cancelled(db, job, attempt_id, started)
+                        return
                 normalized, row_issues = normalize_and_validate(parsed)
                 if normalized is not None:
                     valid_rows.append(normalized)
@@ -384,6 +430,7 @@ def process_import_job(
                     row_fingerprint=fingerprint,
                 )
             )
+        heartbeat.beat()
         if _is_cancelled(db, job.id):
             _abandon_cancelled(db, job, attempt_id, started)
             return
@@ -453,6 +500,7 @@ def _process_master_import(
     storage: LocalFileStorage,
     attempt_id: uuid.UUID | None,
     started: datetime,
+    heartbeat: _Heartbeat,
 ) -> None:
     parser, required_columns, aliases = get_dataset_parser(job.dataset_type)
     valid_rows: list[dict[str, object]] = []
@@ -461,16 +509,20 @@ def _process_master_import(
     with storage.open(job.storage_key) as stream:
         for parsed in parser(stream, required_columns, aliases):
             total += 1
-            if total % CANCELLATION_CHECK_INTERVAL == 0 and _is_cancelled(db, job.id):
-                _abandon_cancelled(db, job, attempt_id, started)
-                return
+            if total % CANCELLATION_CHECK_INTERVAL == 0:
+                heartbeat.beat()
+                if _is_cancelled(db, job.id):
+                    _abandon_cancelled(db, job, attempt_id, started)
+                    return
             normalized, issues = normalize_master_row(parsed, job.dataset_type)
             if normalized is None:
                 errors.extend(issues)
             else:
                 valid_rows.append(normalized)
     seen: set[tuple[object, ...]] = set()
-    for row in valid_rows:
+    for index, row in enumerate(valid_rows, start=1):
+        if index % CANCELLATION_CHECK_INTERVAL == 0:
+            heartbeat.beat()
         model: Product | Warehouse | Supplier | InventorySnapshot
         key: tuple[object, ...]
         row_number = int(cast(int, row["row_number"]))
@@ -780,15 +832,16 @@ def fail_stale_imports(db: Session, stale_after: timedelta) -> int:
     """Mark imports orphaned by a process restart as failed so they can be retried.
 
     The in-process executor is not durable: a restart leaves jobs ``pending`` or
-    ``processing`` forever. Only jobs untouched for longer than ``stale_after`` are
-    affected, so jobs still running in another worker process are left alone.
+    ``processing`` forever. Staleness is measured from ``updated_at``, which is bumped
+    when a job is queued, retried or started and refreshed by the processing heartbeat,
+    so jobs still running in another worker process are left alone.
     """
     cutoff = datetime.now(UTC) - stale_after
     stale_jobs = list(
         db.scalars(
             select(ImportJob).where(
                 ImportJob.status.in_((ImportStatus.PENDING.value, ImportStatus.PROCESSING.value)),
-                func.coalesce(ImportJob.started_at, ImportJob.created_at) < cutoff,
+                ImportJob.updated_at < cutoff,
             )
         )
     )
@@ -830,12 +883,15 @@ def fail_stale_imports(db: Session, stale_after: timedelta) -> int:
         db.commit()
         db.refresh(job)
         record_import_event(
-            db, job, ImportEventType.FAILED, metadata={"failure_category": "interrupted"}
+            db,
+            job,
+            ImportEventType.FAILED,
+            metadata={"failure_category": FailureCategory.PROCESSING_ERROR.value},
         )
         recovered += 1
     if recovered:
         logger.warning(
             "Recovered interrupted imports",
-            extra={"event_name": "stale_imports_recovered", "total_rows": recovered},
+            extra={"event_name": "stale_imports_recovered", "recovered_jobs": recovered},
         )
     return recovered

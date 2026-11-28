@@ -45,7 +45,14 @@ from app.services.google_auth_service import (
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
 
-_OAUTH_COOKIE_PATH = "/api/v1/auth/google"
+def _oauth_cookie_path() -> str:
+    """Scope the nonce cookie to the public path of the Google callback.
+
+    Derived from the configured redirect URI so it follows ``API_V1_PREFIX`` and any
+    reverse-proxy mount point, which the browser sees but the app may not.
+    """
+    callback_path = urllib.parse.urlsplit(get_settings().google_redirect_uri).path
+    return callback_path.rsplit("/", 1)[0] or "/"
 
 
 @router.get("/google/start")
@@ -63,7 +70,7 @@ def google_start() -> RedirectResponse:
         OAUTH_NONCE_COOKIE,
         nonce,
         max_age=int(OAUTH_STATE_TTL.total_seconds()),
-        path=_OAUTH_COOKIE_PATH,
+        path=_oauth_cookie_path(),
         httponly=True,
         secure=get_settings().backend_url.startswith("https://"),
         samesite="lax",
@@ -93,7 +100,7 @@ def google_callback(
             response = RedirectResponse(
                 f"{frontend_url}/#access&auth_error=Google%20sign-in%20could%20not%20be%20completed"
             )
-    response.delete_cookie(OAUTH_NONCE_COOKIE, path=_OAUTH_COOKIE_PATH)
+    response.delete_cookie(OAUTH_NONCE_COOKIE, path=_oauth_cookie_path())
     return response
 
 

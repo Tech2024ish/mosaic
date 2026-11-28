@@ -75,6 +75,10 @@ def upgrade() -> None:
         sa.column("created_at", sa.DateTime(timezone=True)),
         sa.column("row_fingerprint", sa.String(64)),
     )
+    # Stream rows through a server-side cursor so memory stays flat on large tables;
+    # the updates below run on the same connection and transaction while it is open.
+    # The option is set on the statement: Connection.execution_options() would change
+    # the connection itself, and executemany is not allowed on server-side cursors.
     rows = connection.execute(
         sa.select(
             sales.c.id,
@@ -84,13 +88,15 @@ def upgrade() -> None:
             sales.c.quantity,
             sales.c.unit_price,
             sales.c.warehouse_code,
-        ).order_by(
+        )
+        .order_by(
             sales.c.organization_id,
             sales.c.created_at,
             sales.c.source_row_number,
             sales.c.id,
         )
-    ).all()
+        .execution_options(stream_results=True, yield_per=_BATCH)
+    )
 
     occurrences: dict[tuple[str, str], int] = defaultdict(int)
     update = (
