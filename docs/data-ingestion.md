@@ -15,11 +15,11 @@ Phase 2 supports one dataset: `sales_history`. Uploads are tenant-owned and use 
 
 | Column | Rules |
 |---|---|
-| `product_code` | Required, non-empty string. `SKU`, `Product ID`, and `product_id` are accepted aliases. |
+| `product_code` | Required, non-empty string, trimmed and uppercased like master-data codes. `SKU`, `Product ID`, and `product_id` are accepted aliases. |
 | `sale_date` | Required ISO date: `YYYY-MM-DD`. |
 | `quantity` | Required decimal greater than zero. |
 | `unit_price` | Required decimal greater than or equal to zero. |
-| `warehouse_code` | Required, non-empty string. `Warehouse` and `warehouse id` are accepted aliases. |
+| `warehouse_code` | Required, non-empty string, trimmed and uppercased. `Warehouse` and `warehouse id` are accepted aliases. |
 
 `examples/sales_history.csv` is a working sample.
 
@@ -39,7 +39,7 @@ Uploads are limited by `MAX_UPLOAD_SIZE_BYTES` (25 MB by default), streamed in 1
 
 ## Idempotency and duplicates
 
-An import identity is SHA-256(content) scoped by organization and dataset type. A matching identity returns `409 Conflict`, so filename changes cannot cause a duplicate import. Normalized row fingerprints are SHA-256 hashes of the canonical row and are unique in `sales_history`; duplicate rows within a file or across imports become row-level `duplicate_record` errors. This conservative policy avoids double-counting but means a later correction must use a future explicit replacement/reconciliation workflow.
+An import identity is SHA-256(content) scoped by organization and dataset type. A matching identity returns `409 Conflict`, so filename changes cannot cause a duplicate import. Row fingerprints are SHA-256 hashes of the organization, the canonical row (uppercased codes, decimals at 4-place scale) and the row's occurrence number among identical rows in the file. They are unique per organization in `sales_history`. Identical rows within one file are separate genuine sales; re-importing the same or an overlapping export recognizes rows already stored and reports them as row-level `duplicate_record` errors, so only additional occurrences are added. Tenants never affect each other's duplicate detection. A later correction must still use a future explicit replacement/reconciliation workflow.
 
 ## Phase 4 operations
 
@@ -136,3 +136,11 @@ Production deployments must provide PostgreSQL connection settings, storage loca
 ## Phase 18 upload security
 
 The import endpoint requires authentication before processing an upload, accepts only filenames with the `.csv` extension, enforces the configured byte limit while streaming, generates a random storage key, and removes partial files after failures. Stored-file access resolves the path and requires it to remain directly under the configured storage root. Client filenames are retained only as bounded metadata and are not used as filesystem paths.
+
+## Import reliability fixes
+
+- `failed_rows` counts rows with at least one validation issue; `error_summary.error_count` counts individual issues.
+- Cancellation is checked every 100 rows and again before completion. A cancelled import discards all uncommitted rows for every dataset type, and completion is a conditional state transition for master data as well as sales.
+- A cancelled upload no longer blocks re-uploading the same file.
+- On startup, `pending` or `processing` imports untouched for `IMPORT_STALE_AFTER_MINUTES` (default 60) are marked `failed` with `processing_interrupted`, so they can be retried after a restart.
+- CSV exports and validation reports prefix cells beginning with `=`, `+`, `-`, `@`, tab or carriage return with `'` so spreadsheets show them as text.

@@ -146,10 +146,6 @@ def reset_password(db: Session, raw_token: str, new_password: str) -> bool:
     return True
 
 
-def issue_token(user: User) -> str:
-    return create_access_token(user.id)
-
-
 def create_authenticated_session(db: Session, user: User) -> str:
     """Create a database-backed session and issue its matching bearer token."""
     expires_at = datetime.now(UTC) + timedelta(minutes=get_settings().access_token_expire_minutes)

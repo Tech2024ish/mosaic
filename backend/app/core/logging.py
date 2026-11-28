@@ -8,7 +8,9 @@ from time import perf_counter
 from typing import Any
 
 from fastapi import Request, Response
+from fastapi.responses import JSONResponse
 
+logger = logging.getLogger(__name__)
 REQUEST_ID_HEADER = "X-Request-ID"
 _SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 request_id_context: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -73,7 +75,24 @@ async def request_id_middleware(
     started = perf_counter()
     token = request_id_context.set(request_id)
     try:
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            # Handle here, while the request ID context is still set; the app-level
+            # handler runs outside this middleware after the context has been reset.
+            logger.error(
+                "Unhandled application exception",
+                exc_info=exc,
+                extra={"event_name": "unhandled_exception", "status": 500},
+            )
+            response = JSONResponse(
+                status_code=500,
+                content={
+                    "code": "internal_error",
+                    "message": "Internal server error",
+                    "request_id": request_id,
+                },
+            )
         response.headers["Server-Timing"] = f"app;dur={(perf_counter() - started) * 1000:.2f}"
         response.headers[REQUEST_ID_HEADER] = request_id
         return response

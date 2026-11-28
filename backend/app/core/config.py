@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     smtp_password: str | None = None
     smtp_from_email: str = "no-reply@mosaic.local"
     smtp_use_tls: bool = True
+    import_stale_after_minutes: int = 60
+    auth_rate_limit_attempts: int = 10
+    auth_rate_limit_window_seconds: int = 60
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[3] / ".env",
@@ -66,6 +69,10 @@ class Settings(BaseSettings):
             raise ValueError("email verification and SMTP settings are invalid")
         if self.max_upload_size_bytes < 1 or self.report_export_max_rows < 1:
             raise ValueError("upload and report export limits must be positive")
+        if self.import_stale_after_minutes < 1:
+            raise ValueError("import_stale_after_minutes must be positive")
+        if self.auth_rate_limit_attempts < 1 or self.auth_rate_limit_window_seconds < 1:
+            raise ValueError("authentication rate limit settings are invalid")
         if self.db_pool_size < 1 or self.db_max_overflow < 0 or self.db_pool_timeout_seconds < 1:
             raise ValueError("database pool settings are invalid")
         if self.environment.lower() in {"production", "prod"}:

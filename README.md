@@ -222,3 +222,12 @@ The authenticated workspace provides a Product & Warehouse Performance view. It 
 ## Phase 16 business insights
 
 Authenticated users can access `GET /api/v1/insights/overview` for deterministic sales, product, warehouse, and current-inventory observations. `GET /api/v1/insights/comparison` compares a required current date range with the immediately preceding range of equal length. Insights use explicit categories such as positive, negative, informational, and attention; no forecasts, AI explanations, or recommendations are generated. Both endpoints validate dates, reuse tenant-scoped services, and return empty results safely.
+
+## Security and data-integrity fixes
+
+- Sales fingerprints are tenant-scoped (migration `0011_tenant_sales_fingerprints`), and repeated identical sales in a file are kept. Run `alembic upgrade head` after pulling. The migration uppercases stored sales codes, which the downgrade cannot reverse.
+- Every bearer token must reference a revocable database session.
+- Google sign-in binds its OAuth `state` to an HttpOnly browser cookie. Linking Google to an existing password account whose email was never verified removes that account's unproven password.
+- Login, registration and forgot-password are limited per client IP and submitted email (`AUTH_RATE_LIMIT_ATTEMPTS` per `AUTH_RATE_LIMIT_WINDOW_SECONDS`). Reset tokens are 256-bit random values and are not rate-limited. The limit is per process, so a distributed limiter is still needed for a global limit across replicas. Behind a reverse proxy, set uvicorn's `FORWARDED_ALLOW_IPS` to the proxy's address so client IPs come from `X-Forwarded-For`.
+- API responses send `Content-Security-Policy: default-src 'none'` (except `/docs` and `/redoc`), and production frontend builds include a CSP meta tag restricting scripts and connections to the app and `VITE_API_URL`.
+- Unhandled errors return the request's `X-Request-ID` in both the header and the body.
