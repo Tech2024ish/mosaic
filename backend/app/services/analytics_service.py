@@ -52,6 +52,19 @@ def _sales_statement(
     return statement
 
 
+def _sqlite_period(period: TrendPeriod, column: Any) -> Any:
+    """SQLite equivalent of PostgreSQL date_trunc, producing the same period keys.
+
+    Weeks start on Monday like PostgreSQL: advance to the week's Sunday, then go back
+    six days.
+    """
+    if period == TrendPeriod.WEEK:
+        return func.date(column, "weekday 0", "-6 days")
+    if period == TrendPeriod.MONTH:
+        return func.strftime("%Y-%m", column)
+    return func.strftime("%Y-%m-%d", column)
+
+
 def sales_analytics(
     db: Session,
     organization_id: uuid.UUID,
@@ -102,12 +115,7 @@ def sales_analytics_query(
     group_expression: Any
     if group_by == SalesGroupBy.DATE:
         if db.get_bind().dialect.name == "sqlite":
-            format_string = {
-                TrendPeriod.DAY: "%Y-%m-%d",
-                TrendPeriod.WEEK: "%Y-W%W",
-                TrendPeriod.MONTH: "%Y-%m",
-            }[period]
-            group_expression = func.strftime(format_string, filtered.c.sale_date)
+            group_expression = _sqlite_period(period, filtered.c.sale_date)
         else:
             group_expression = func.date_trunc(period.value, filtered.c.sale_date)
         statement = (
@@ -279,12 +287,7 @@ def sales_trend(
     warehouse_code: str | None = None,
 ) -> SalesTrendResponse:
     if db.get_bind().dialect.name == "sqlite":
-        format_string = {
-            TrendPeriod.DAY: "%Y-%m-%d",
-            TrendPeriod.WEEK: "%Y-W%W",
-            TrendPeriod.MONTH: "%Y-%m",
-        }[period]
-        period_expression = func.strftime(format_string, SalesHistory.sale_date).label("period")
+        period_expression = _sqlite_period(period, SalesHistory.sale_date).label("period")
     else:
         period_expression = func.date_trunc(period.value, SalesHistory.sale_date).label("period")
     revenue = SalesHistory.quantity * SalesHistory.unit_price

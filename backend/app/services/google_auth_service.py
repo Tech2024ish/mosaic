@@ -31,25 +31,44 @@ def _settings_or_raise() -> tuple[str, str]:
     return settings.google_client_id, settings.google_client_secret
 
 
-def create_google_state() -> str:
-    settings = get_settings()
+OAUTH_NONCE_COOKIE = "mosaic_google_oauth_nonce"
+OAUTH_STATE_TTL = timedelta(minutes=10)
+
+
+def new_oauth_nonce() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def create_google_state(nonce: str) -> str:
+    """Signed state carrying a nonce that is also stored in a browser cookie.
+
+    Binding the state to the browser that started sign-in prevents login CSRF: an
+    attacker's callback URL fails because the victim's browser lacks the matching cookie.
+    """
     payload = {
         "purpose": "google_oauth",
-        "nonce": secrets.token_urlsafe(24),
-        "exp": datetime.now(UTC) + timedelta(minutes=10),
+        "nonce": nonce,
+        "exp": datetime.now(UTC) + OAUTH_STATE_TTL,
     }
-    return jwt.encode(payload, settings.secret_key, algorithm="HS256")
+    return jwt.encode(payload, get_settings().secret_key, algorithm="HS256")
 
 
-def validate_google_state(state: str) -> bool:
+def validate_google_state(state: str, expected_nonce: str | None) -> bool:
+    if not expected_nonce:
+        return False
     try:
         payload = jwt.decode(state, get_settings().secret_key, algorithms=["HS256"])
     except jwt.InvalidTokenError:
         return False
-    return payload.get("purpose") == "google_oauth" and isinstance(payload.get("nonce"), str)
+    nonce = payload.get("nonce")
+    return (
+        payload.get("purpose") == "google_oauth"
+        and isinstance(nonce, str)
+        and secrets.compare_digest(nonce, expected_nonce)
+    )
 
 
-def google_authorization_url() -> str:
+def google_authorization_url(state: str) -> str:
     client_id, _ = _settings_or_raise()
     settings = get_settings()
     query = urllib.parse.urlencode(
@@ -59,7 +78,7 @@ def google_authorization_url() -> str:
             "response_type": "code",
             "scope": "openid email profile",
             "access_type": "online",
-            "state": create_google_state(),
+            "state": state,
             "prompt": "select_account",
         }
     )
@@ -145,6 +164,19 @@ def authenticate_google_callback(db: Session, code: str) -> str:
     elif not user.is_active:
         raise GoogleAuthError
     else:
+        if user.google_subject is None and user.email_verified_at is None:
+            # Nobody proved ownership of this email for the existing password account, so
+            # it may have been pre-registered by someone else. Google has now verified the
+            # real owner: drop the unproven password and pending verification links rather
+            # than letting the original registrant keep access to the linked account.
+            now = datetime.now(UTC)
+            user.password_hash = None
+            for verification in user.email_verification_tokens:
+                if verification.used_at is None:
+                    verification.used_at = now
+            for session in user.sessions:
+                if session.revoked_at is None:
+                    session.revoked_at = now
         user.google_subject = subject
         user.email_verified_at = user.email_verified_at or datetime.now(UTC)
     try:

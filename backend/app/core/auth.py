@@ -73,7 +73,9 @@ def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
-    user, _ = _get_authentication(credentials, db)
+    # Every token must reference a revocable database session; a token without one
+    # could not be revoked by logout or password reset.
+    user, _ = _get_authentication(credentials, db, require_session=True)
     return user
 
 

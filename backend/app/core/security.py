@@ -4,6 +4,9 @@ from fastapi import Request, Response
 from pwdlib import PasswordHash
 
 password_hash = PasswordHash.recommended()
+# Interactive API docs load their UI assets from a CDN, so they keep the default policy.
+_DOCS_PATHS = ("/docs", "/redoc")
+API_CONTENT_SECURITY_POLICY = "default-src 'none'; frame-ancestors 'none'"
 
 
 def hash_password(password: str) -> str:
@@ -23,4 +26,6 @@ async def security_headers_middleware(
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if not request.url.path.startswith(_DOCS_PATHS):
+        response.headers.setdefault("Content-Security-Policy", API_CONTENT_SECURITY_POLICY)
     return response

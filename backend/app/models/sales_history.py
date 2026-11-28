@@ -2,7 +2,7 @@ import uuid
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import Date, ForeignKey, Index, Numeric, String, Uuid
+from sqlalchemy import Date, ForeignKey, Index, Numeric, String, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import TimestampedModel
@@ -13,6 +13,9 @@ class SalesHistory(TimestampedModel):
     __table_args__ = (
         Index("ix_sales_history_org_date", "organization_id", "sale_date"),
         Index("ix_sales_history_org_product", "organization_id", "product_code"),
+        UniqueConstraint(
+            "organization_id", "row_fingerprint", name="uq_sales_history_org_row_fingerprint"
+        ),
     )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
@@ -27,5 +30,5 @@ class SalesHistory(TimestampedModel):
     quantity: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     unit_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     warehouse_code: Mapped[str] = mapped_column(String(200), nullable=False)
-    row_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    row_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     import_job = relationship("ImportJob", back_populates="sales_records")

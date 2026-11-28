@@ -55,7 +55,8 @@ def test_import_persists_valid_rows_and_isolates_tenant() -> None:
         stored = db.get(type(job), job.id)
         assert stored is not None
         assert stored.status == ImportStatus.COMPLETED.value
-        assert (stored.total_rows, stored.successful_rows, stored.failed_rows) == (3, 1, 2)
+        # The repeated P-1 row is a second genuine sale; only the bad date fails.
+        assert (stored.total_rows, stored.successful_rows, stored.failed_rows) == (3, 2, 1)
         assert (
             db.scalar(select(SalesHistory).where(SalesHistory.organization_id == org_a.id))
             is not None

@@ -160,7 +160,15 @@ def test_me_requires_auth_and_returns_safe_user_data() -> None:
     payload = registration_payload()
     client = TestClient(app)
     registered = client.post("/api/v1/auth/register", json=payload).json()
-    token = create_access_token(uuid.UUID(registered["id"]))
+    sessionless = create_access_token(uuid.UUID(registered["id"]))
+    assert (
+        client.get(
+            "/api/v1/auth/me", headers={"Authorization": f"Bearer {sessionless}"}
+        ).status_code
+        == 401
+    ), "tokens without a revocable session must be rejected"
+    verify_test_user(payload["email"])
+    token = client.post("/api/v1/auth/login", json=payload).json()["access_token"]
     response = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 200
     assert response.json()["id"] == registered["id"]

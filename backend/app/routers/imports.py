@@ -14,6 +14,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -41,6 +42,7 @@ from app.schemas.imports import (
 from app.schemas.imports import (
     ImportStatus as ImportStatusSchema,
 )
+from app.services.csv_safety import spreadsheet_safe
 from app.services.import_service import (
     DuplicateImportError,
     ImportNotCancellableError,
@@ -96,7 +98,8 @@ async def upload_import(
     except OSError as exc:
         raise HTTPException(status_code=503, detail="Upload storage is unavailable") from exc
     try:
-        job = create_import_job(
+        job = await run_in_threadpool(
+            create_import_job,
             db,
             current_user.organization_id,
             current_user.id,
@@ -107,7 +110,7 @@ async def upload_import(
             size,
         )
     except DuplicateImportError as exc:
-        file_storage.delete(storage_key)
+        await run_in_threadpool(file_storage.delete, storage_key)
         raise HTTPException(
             status_code=409, detail={"message": str(exc), "existing_import_id": exc.existing_job_id}
         ) from exc
@@ -169,7 +172,13 @@ def download_error_report(
                 .order_by(ImportError.row_number, ImportError.id)
             )
             for error in report_query.yield_per(1000):
-                writer.writerow((error.row_number, error.field_name or "", error.message))
+                writer.writerow(
+                    (
+                        error.row_number,
+                        spreadsheet_safe(error.field_name or ""),
+                        spreadsheet_safe(error.message),
+                    )
+                )
                 yield output.getvalue()
                 output.seek(0)
                 output.truncate(0)

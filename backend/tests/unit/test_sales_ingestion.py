@@ -88,7 +88,9 @@ def test_fingerprints_are_deterministic_and_tenant_scoped() -> None:
     )
     sale, _ = normalize_and_validate(rows[0])
     assert sale is not None
-    assert row_fingerprint(sale) == row_fingerprint(sale)
+    assert row_fingerprint("org-a", sale, 1) == row_fingerprint("org-a", sale, 1)
+    assert row_fingerprint("org-a", sale, 1) != row_fingerprint("org-b", sale, 1)
+    assert row_fingerprint("org-a", sale, 1) != row_fingerprint("org-a", sale, 2)
     assert file_fingerprint("abc", "sales_history", "org-a") != file_fingerprint(
         "abc", "sales_history", "org-b"
     )

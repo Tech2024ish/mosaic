@@ -1,11 +1,12 @@
 import urllib.parse
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
 from app.core.auth import get_current_session, get_current_user
 from app.core.config import get_settings
+from app.core.rate_limit import enforce_rate_limit
 from app.infrastructure.database.session import get_db
 from app.models.session import UserSession
 from app.models.user import User
@@ -30,27 +31,51 @@ from app.services.auth_service import (
 )
 from app.services.email_service import send_password_reset_email, send_verification_email
 from app.services.google_auth_service import (
+    OAUTH_NONCE_COOKIE,
+    OAUTH_STATE_TTL,
     GoogleAuthError,
     GoogleAuthNotConfigured,
     authenticate_google_callback,
+    create_google_state,
     google_authorization_url,
+    new_oauth_nonce,
     validate_google_state,
 )
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
 
+def _oauth_cookie_path() -> str:
+    """Scope the nonce cookie to the public path of the Google callback.
+
+    Derived from the configured redirect URI so it follows ``API_V1_PREFIX`` and any
+    reverse-proxy mount point, which the browser sees but the app may not.
+    """
+    callback_path = urllib.parse.urlsplit(get_settings().google_redirect_uri).path
+    return callback_path.rsplit("/", 1)[0] or "/"
+
+
 @router.get("/google/start")
 def google_start() -> RedirectResponse:
+    nonce = new_oauth_nonce()
     try:
-        return RedirectResponse(
-            google_authorization_url(), status_code=status.HTTP_307_TEMPORARY_REDIRECT
-        )
+        url = google_authorization_url(create_google_state(nonce))
     except GoogleAuthNotConfigured:
         frontend_url = get_settings().frontend_url.rstrip("/")
         return RedirectResponse(
             f"{frontend_url}/#access&auth_error=Google%20sign-in%20is%20not%20configured"
         )
+    response = RedirectResponse(url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+    response.set_cookie(
+        OAUTH_NONCE_COOKIE,
+        nonce,
+        max_age=int(OAUTH_STATE_TTL.total_seconds()),
+        path=_oauth_cookie_path(),
+        httponly=True,
+        secure=get_settings().backend_url.startswith("https://"),
+        samesite="lax",
+    )
+    return response
 
 
 @router.get("/google/callback")
@@ -58,24 +83,36 @@ def google_callback(
     code: str | None = Query(default=None),
     state: str | None = Query(default=None),
     error: str | None = Query(default=None),
+    oauth_nonce: str | None = Cookie(default=None, alias=OAUTH_NONCE_COOKIE),
     db: Session = Depends(get_db),
 ) -> RedirectResponse:
-    settings_url = get_settings().frontend_url.rstrip("/")
-    if error or code is None or state is None or not validate_google_state(state):
-        return RedirectResponse(
-            f"{settings_url}/#access&auth_error=Google%20sign-in%20was%20cancelled%20or%20invalid"
+    frontend_url = get_settings().frontend_url.rstrip("/")
+    response: RedirectResponse
+    if error or code is None or state is None or not validate_google_state(state, oauth_nonce):
+        response = RedirectResponse(
+            f"{frontend_url}/#access&auth_error=Google%20sign-in%20was%20cancelled%20or%20invalid"
         )
-    try:
-        token = authenticate_google_callback(db, code)
-    except (GoogleAuthError, GoogleAuthNotConfigured):
-        return RedirectResponse(
-            f"{settings_url}/#access&auth_error=Google%20sign-in%20could%20not%20be%20completed"
-        )
-    return RedirectResponse(f"{settings_url}/#oauth_token={urllib.parse.quote(token)}")
+    else:
+        try:
+            token = authenticate_google_callback(db, code)
+            response = RedirectResponse(f"{frontend_url}/#oauth_token={urllib.parse.quote(token)}")
+        except (GoogleAuthError, GoogleAuthNotConfigured):
+            response = RedirectResponse(
+                f"{frontend_url}/#access&auth_error=Google%20sign-in%20could%20not%20be%20completed"
+            )
+    response.delete_cookie(OAUTH_NONCE_COOKIE, path=_oauth_cookie_path())
+    return response
 
 
-@router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-def register(payload: UserRegistrationRequest, db: Session = Depends(get_db)) -> User:
+@router.post(
+    "/register",
+    response_model=UserResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def register(
+    payload: UserRegistrationRequest, request: Request, db: Session = Depends(get_db)
+) -> User:
+    enforce_rate_limit(request, "register", str(payload.email))
     try:
         user, verification_token = register_user(
             db, str(payload.email), payload.name, payload.password
@@ -89,7 +126,8 @@ def register(payload: UserRegistrationRequest, db: Session = Depends(get_db)) ->
 
 
 @router.post("/login", response_model=TokenResponse)
-def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
+def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> TokenResponse:
+    enforce_rate_limit(request, "login", str(payload.email))
     try:
         user = authenticate_user(db, str(payload.email), payload.password)
     except UnverifiedEmailError as exc:
@@ -104,8 +142,14 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse
     return TokenResponse(access_token=create_authenticated_session(db, user))
 
 
-@router.post("/forgot-password", status_code=status.HTTP_202_ACCEPTED)
-def forgot_password(payload: PasswordResetRequest, db: Session = Depends(get_db)) -> Response:
+@router.post(
+    "/forgot-password",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def forgot_password(
+    payload: PasswordResetRequest, request: Request, db: Session = Depends(get_db)
+) -> Response:
+    enforce_rate_limit(request, "forgot-password", str(payload.email))
     reset = create_password_reset(db, str(payload.email))
     if reset is not None:
         user, token = reset
@@ -113,7 +157,10 @@ def forgot_password(payload: PasswordResetRequest, db: Session = Depends(get_db)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 
-@router.post("/reset-password", status_code=status.HTTP_204_NO_CONTENT)
+@router.post(
+    "/reset-password",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
 def reset_password_endpoint(
     payload: PasswordResetConfirmRequest, db: Session = Depends(get_db)
 ) -> Response:
