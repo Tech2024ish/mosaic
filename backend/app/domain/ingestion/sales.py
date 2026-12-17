@@ -39,8 +39,9 @@ def normalize_and_validate(row: ParsedRow) -> tuple[NormalizedSale | None, list[
             )
         return value
 
-    product_code = required("product_code")
-    warehouse_code = required("warehouse_code")
+    # Codes are normalized exactly like master data so joins and filters match.
+    product_code = required("product_code").upper()
+    warehouse_code = required("warehouse_code").upper()
     date_value = required("sale_date")
     quantity_value = required("quantity")
     price_value = required("unit_price")

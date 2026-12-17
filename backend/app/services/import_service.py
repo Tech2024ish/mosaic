@@ -1,21 +1,21 @@
 import logging
 import uuid
-from datetime import UTC, datetime
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.session import sessionmaker
 
 from app.domain.ingestion.audit_policy import ImportEventType
-from app.domain.ingestion.contracts import ValidationIssue
-from app.domain.ingestion.csv_parser import CsvFormatError
+from app.domain.ingestion.contracts import NormalizedSale, ValidationIssue
 from app.domain.ingestion.failure import FailureCategory, classify_failure
-from app.domain.ingestion.fingerprint import file_fingerprint, row_fingerprint
+from app.domain.ingestion.fingerprint import file_fingerprint, row_fingerprint, sale_identity
 from app.domain.ingestion.registry import get_dataset_parser
 from app.domain.ingestion.retry_policy import can_cancel, can_retry
 from app.domain.ingestion.sales import normalize_and_validate
@@ -60,11 +60,13 @@ def create_import_job(
     file_size_bytes: int,
 ) -> ImportJob:
     fingerprint = file_fingerprint(content_sha256, dataset_type, str(organization_id))
+    # Cancelled jobs cannot be retried, so they must not block re-uploading the same file.
     existing = db.scalar(
         select(ImportJob).where(
             ImportJob.organization_id == organization_id,
             ImportJob.dataset_type == dataset_type,
             ImportJob.content_sha256 == content_sha256,
+            ImportJob.status != ImportStatus.CANCELLED.value,
         )
     )
     if existing:
@@ -160,6 +162,169 @@ def finish_processing_attempt(
     db.commit()
 
 
+CANCELLATION_CHECK_INTERVAL = 100
+FINGERPRINT_LOOKUP_BATCH = 1000
+HEARTBEAT_INTERVAL = timedelta(minutes=1)
+
+
+class _Heartbeat:
+    """Refresh a running job's ``updated_at`` so startup recovery leaves it alone.
+
+    Import work runs in one long transaction, so the heartbeat commits through its own
+    short session. SQLite allows only one writer and the import transaction already
+    holds the write lock, so the heartbeat is skipped there (SQLite is development-only).
+    """
+
+    def __init__(
+        self, session_factory: sessionmaker[Session], job_id: uuid.UUID, enabled: bool
+    ) -> None:
+        self._session_factory = session_factory
+        self._job_id = job_id
+        self._enabled = enabled
+        self._last = datetime.now(UTC)
+
+    def beat(self) -> None:
+        now = datetime.now(UTC)
+        if not self._enabled or now - self._last < HEARTBEAT_INTERVAL:
+            return
+        self._last = now
+        try:
+            with self._session_factory() as db:
+                db.execute(
+                    update(ImportJob)
+                    .where(
+                        ImportJob.id == self._job_id,
+                        ImportJob.status == ImportStatus.PROCESSING.value,
+                    )
+                    .values(updated_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                db.commit()
+        except SQLAlchemyError:
+            logger.warning(
+                "Import heartbeat failed",
+                extra={"import_id": str(self._job_id), "event_name": "import_heartbeat_failed"},
+            )
+
+
+def _is_cancelled(db: Session, job_id: uuid.UUID) -> bool:
+    return (
+        db.scalar(select(ImportJob.status).where(ImportJob.id == job_id))
+        == ImportStatus.CANCELLED.value
+    )
+
+
+def _failed_row_count(issues: list[ValidationIssue]) -> int:
+    """A row with several validation issues is still one failed row."""
+    return len({issue.row_number for issue in issues})
+
+
+def _abandon_cancelled(
+    db: Session, job: ImportJob, attempt_id: uuid.UUID | None, started: datetime
+) -> None:
+    """Discard uncommitted work for a cancelled job, then record the attempt outcome."""
+    db.rollback()
+    logger.info(
+        "Import cancelled",
+        extra={"import_id": str(job.id), "organization_id": str(job.organization_id)},
+    )
+    if attempt_id is not None:
+        finish_processing_attempt(
+            db,
+            attempt_id,
+            ImportStatus.CANCELLED.value,
+            datetime.now(UTC),
+            FailureCategory.CANCELLATION,
+            started,
+        )
+
+
+def _existing_sales_fingerprints(
+    db: Session, organization_id: uuid.UUID, fingerprints: set[str]
+) -> set[str]:
+    ordered = sorted(fingerprints)
+    existing: set[str] = set()
+    for start in range(0, len(ordered), FINGERPRINT_LOOKUP_BATCH):
+        chunk = ordered[start : start + FINGERPRINT_LOOKUP_BATCH]
+        existing.update(
+            db.scalars(
+                select(SalesHistory.row_fingerprint).where(
+                    SalesHistory.organization_id == organization_id,
+                    SalesHistory.row_fingerprint.in_(chunk),
+                )
+            )
+        )
+    return existing
+
+
+def _complete_job(
+    db: Session,
+    job: ImportJob,
+    attempt_id: uuid.UUID | None,
+    started: datetime,
+    total: int,
+    issues: list[ValidationIssue],
+) -> bool:
+    """Conditionally complete a processing job; False when it was cancelled meanwhile."""
+    failed_rows = _failed_row_count(issues)
+    error_summary: dict[str, object] = {
+        "error_count": len(issues),
+        "codes": sorted({issue.error_code for issue in issues}),
+    }
+    completed_at = datetime.now(UTC)
+    completed = cast(
+        CursorResult[Any],
+        db.execute(
+            update(ImportJob)
+            .where(ImportJob.id == job.id, ImportJob.status == ImportStatus.PROCESSING.value)
+            .values(
+                status=ImportStatus.COMPLETED.value,
+                completed_at=completed_at,
+                total_rows=total,
+                successful_rows=total - failed_rows,
+                failed_rows=failed_rows,
+                error_summary=error_summary,
+            )
+            .execution_options(synchronize_session=False)
+        ),
+    )
+    if completed.rowcount != 1:
+        # The job left `processing` meanwhile: cancelled by a user, or failed by stale-import
+        # recovery (which already finalized the attempt). Discard the work either way.
+        db.rollback()
+        if _is_cancelled(db, job.id):
+            _abandon_cancelled(db, job, attempt_id, started)
+        return False
+    if attempt_id is not None:
+        attempt = db.get(ImportProcessingAttempt, attempt_id)
+        if attempt is not None:
+            attempt.status = ImportStatus.COMPLETED.value
+            attempt.finished_at = completed_at
+            attempt.duration_seconds = Decimal(str((completed_at - started).total_seconds()))
+    db.commit()
+    db.refresh(job)
+    record_import_event(
+        db,
+        job,
+        ImportEventType.COMPLETED,
+        metadata={"total_rows": total, "failed_rows": failed_rows},
+    )
+    logger.info(
+        "Import completed",
+        extra={
+            "import_id": str(job.id),
+            "organization_id": str(job.organization_id),
+            "dataset_type": job.dataset_type,
+            "status": job.status,
+            "total_rows": total,
+            "successful_rows": total - failed_rows,
+            "failed_rows": failed_rows,
+            "duration_seconds": (completed_at - started).total_seconds(),
+        },
+    )
+    return True
+
+
 def process_import_job(
     job_id: uuid.UUID, storage: LocalFileStorage, session_factory: sessionmaker[Session]
 ) -> None:
@@ -186,43 +351,29 @@ def process_import_job(
         db.refresh(job)
         record_import_event(db, job, ImportEventType.PROCESSING_STARTED)
         attempt_id = start_processing_attempt(db, job, started)
+        heartbeat = _Heartbeat(
+            session_factory, job.id, enabled=db.get_bind().dialect.name != "sqlite"
+        )
         if job.dataset_type != DatasetType.SALES_HISTORY.value:
-            _process_master_import(db, job, storage, attempt_id)
+            _process_master_import(db, job, storage, attempt_id, started, heartbeat)
             return
         parser, required_columns, aliases = get_dataset_parser(job.dataset_type)
-        valid_rows = []
-        errors: list[tuple[ValidationIssue, dict[str, str]]] = []
+        valid_rows: list[NormalizedSale] = []
+        issues: list[ValidationIssue] = []
         total = 0
         with storage.open(job.storage_key) as stream:
-            try:
-                for parsed in parser(stream, required_columns, aliases):
-                    if db.scalar(
-                        select(ImportJob.id).where(
-                            ImportJob.id == job.id,
-                            ImportJob.status == ImportStatus.CANCELLED.value,
-                        )
-                    ):
-                        logger.info(
-                            "Import cancelled",
-                            extra={
-                                "import_id": str(job.id),
-                                "organization_id": str(job.organization_id),
-                            },
-                        )
-                        finish_processing_attempt(
-                            db,
-                            attempt_id,
-                            ImportStatus.CANCELLED.value,
-                            datetime.now(UTC),
-                            FailureCategory.CANCELLATION,
-                            started,
-                        )
+            for parsed in parser(stream, required_columns, aliases):
+                total += 1
+                if total % CANCELLATION_CHECK_INTERVAL == 0:
+                    heartbeat.beat()
+                    if _is_cancelled(db, job.id):
+                        _abandon_cancelled(db, job, attempt_id, started)
                         return
-                    total += 1
-                    normalized, row_issues = normalize_and_validate(parsed)
-                    if normalized is not None:
-                        valid_rows.append((normalized, parsed.values))
-                        staging = StagingSalesRecord(
+                normalized, row_issues = normalize_and_validate(parsed)
+                if normalized is not None:
+                    valid_rows.append(normalized)
+                    db.add(
+                        StagingSalesRecord(
                             import_job_id=job.id,
                             organization_id=job.organization_id,
                             row_number=parsed.row_number,
@@ -234,123 +385,57 @@ def process_import_job(
                             warehouse_code=normalized.warehouse_code,
                             is_valid=True,
                         )
-                    else:
-                        staging = StagingSalesRecord(
+                    )
+                else:
+                    db.add(
+                        StagingSalesRecord(
                             import_job_id=job.id,
                             organization_id=job.organization_id,
                             row_number=parsed.row_number,
                             raw_payload=parsed.values,
                             is_valid=False,
                         )
-                    db.add(staging)
-                    errors.extend((issue, parsed.values) for issue in row_issues)
-                fingerprints = {row_fingerprint(row) for row, _ in valid_rows}
-                existing = set(
-                    db.scalars(
-                        select(SalesHistory.row_fingerprint).where(
-                            SalesHistory.row_fingerprint.in_(fingerprints)
-                        )
                     )
-                )
-                seen: set[str] = set()
-                for normalized, raw in valid_rows:
-                    fingerprint = row_fingerprint(normalized)
-                    if fingerprint in existing or fingerprint in seen:
-                        errors.append(
-                            (
-                                ValidationIssue(
-                                    normalized.row_number,
-                                    "duplicate_record",
-                                    "Duplicate sales record",
-                                    None,
-                                    None,
-                                ),
-                                raw,
-                            )
-                        )
-                        continue
-                    seen.add(fingerprint)
-                    db.add(
-                        SalesHistory(
-                            organization_id=job.organization_id,
-                            import_job_id=job.id,
-                            source_row_number=normalized.row_number,
-                            product_code=normalized.product_code,
-                            sale_date=normalized.sale_date,
-                            quantity=normalized.quantity,
-                            unit_price=normalized.unit_price,
-                            warehouse_code=normalized.warehouse_code,
-                            row_fingerprint=fingerprint,
-                        )
-                    )
-            except CsvFormatError:
-                raise
-        for issue, _raw in errors:
-            if issue is not None:
-                db.add(
-                    ImportError(
-                        import_job_id=job.id,
-                        row_number=issue.row_number,
-                        field_name=issue.field_name,
-                        error_code=issue.error_code,
-                        message=issue.message,
-                        raw_value=issue.raw_value,
-                    )
-                )
-        job.total_rows = total
-        job.failed_rows = len([issue for issue, _ in errors if issue is not None])
-        job.successful_rows = total - job.failed_rows
-        job.error_summary = {
-            "error_count": job.failed_rows,
-            "codes": sorted({issue.error_code for issue, _ in errors if issue is not None}),
-        }
-        completed = cast(
-            CursorResult[Any],
-            db.execute(
-                update(ImportJob)
-                .where(ImportJob.id == job.id, ImportJob.status == ImportStatus.PROCESSING.value)
-                .values(
-                    status=ImportStatus.COMPLETED.value,
-                    completed_at=datetime.now(UTC),
-                    total_rows=total,
-                    successful_rows=job.successful_rows,
-                    failed_rows=job.failed_rows,
-                    error_summary=job.error_summary,
-                )
-            ),
+                issues.extend(row_issues)
+        organization = str(job.organization_id)
+        occurrences: dict[str, int] = defaultdict(int)
+        fingerprinted: list[tuple[NormalizedSale, str]] = []
+        for normalized in valid_rows:
+            identity = sale_identity(normalized)
+            occurrences[identity] += 1
+            fingerprinted.append(
+                (normalized, row_fingerprint(organization, normalized, occurrences[identity]))
+            )
+        existing = _existing_sales_fingerprints(
+            db, job.organization_id, {fingerprint for _, fingerprint in fingerprinted}
         )
-        if completed.rowcount != 1:
-            db.rollback()
+        for normalized, fingerprint in fingerprinted:
+            if fingerprint in existing:
+                issues.append(
+                    ValidationIssue(
+                        normalized.row_number, "duplicate_record", "Duplicate sales record"
+                    )
+                )
+                continue
+            db.add(
+                SalesHistory(
+                    organization_id=job.organization_id,
+                    import_job_id=job.id,
+                    source_row_number=normalized.row_number,
+                    product_code=normalized.product_code,
+                    sale_date=normalized.sale_date,
+                    quantity=normalized.quantity,
+                    unit_price=normalized.unit_price,
+                    warehouse_code=normalized.warehouse_code,
+                    row_fingerprint=fingerprint,
+                )
+            )
+        heartbeat.beat()
+        if _is_cancelled(db, job.id):
+            _abandon_cancelled(db, job, attempt_id, started)
             return
-        job.status = ImportStatus.COMPLETED.value
-        completed_at = datetime.now(UTC)
-        job.completed_at = completed_at
-        if attempt_id is not None:
-            attempt = db.get(ImportProcessingAttempt, attempt_id)
-            if attempt is not None:
-                attempt.status = ImportStatus.COMPLETED.value
-                attempt.finished_at = completed_at
-                attempt.duration_seconds = Decimal(str((completed_at - started).total_seconds()))
-        db.commit()
-        record_import_event(
-            db,
-            job,
-            ImportEventType.COMPLETED,
-            metadata={"total_rows": total, "failed_rows": job.failed_rows},
-        )
-        logger.info(
-            "Import completed",
-            extra={
-                "import_id": str(job.id),
-                "organization_id": str(job.organization_id),
-                "dataset_type": job.dataset_type,
-                "status": job.status,
-                "total_rows": total,
-                "successful_rows": job.successful_rows,
-                "failed_rows": job.failed_rows,
-                "duration_seconds": (completed_at - started).total_seconds(),
-            },
-        )
+        _add_import_errors(db, job, issues)
+        _complete_job(db, job, attempt_id, started, total, issues)
     except Exception as exc:
         db.rollback()
         if job is not None:
@@ -395,11 +480,27 @@ def process_import_job(
         db.close()
 
 
+def _add_import_errors(db: Session, job: ImportJob, issues: list[ValidationIssue]) -> None:
+    for issue in issues:
+        db.add(
+            ImportError(
+                import_job_id=job.id,
+                row_number=issue.row_number,
+                field_name=issue.field_name,
+                error_code=issue.error_code,
+                message=issue.message,
+                raw_value=issue.raw_value,
+            )
+        )
+
+
 def _process_master_import(
     db: Session,
     job: ImportJob,
     storage: LocalFileStorage,
     attempt_id: uuid.UUID | None,
+    started: datetime,
+    heartbeat: _Heartbeat,
 ) -> None:
     parser, required_columns, aliases = get_dataset_parser(job.dataset_type)
     valid_rows: list[dict[str, object]] = []
@@ -408,28 +509,20 @@ def _process_master_import(
     with storage.open(job.storage_key) as stream:
         for parsed in parser(stream, required_columns, aliases):
             total += 1
-            if (
-                total % 100 == 0
-                and db.scalar(select(ImportJob.status).where(ImportJob.id == job.id))
-                == ImportStatus.CANCELLED.value
-            ):
-                if attempt_id is not None:
-                    finish_processing_attempt(
-                        db,
-                        attempt_id,
-                        ImportStatus.CANCELLED.value,
-                        datetime.now(UTC),
-                        FailureCategory.CANCELLATION,
-                    )
-                db.rollback()
-                return
+            if total % CANCELLATION_CHECK_INTERVAL == 0:
+                heartbeat.beat()
+                if _is_cancelled(db, job.id):
+                    _abandon_cancelled(db, job, attempt_id, started)
+                    return
             normalized, issues = normalize_master_row(parsed, job.dataset_type)
             if normalized is None:
                 errors.extend(issues)
             else:
                 valid_rows.append(normalized)
     seen: set[tuple[object, ...]] = set()
-    for row in valid_rows:
+    for index, row in enumerate(valid_rows, start=1):
+        if index % CANCELLATION_CHECK_INTERVAL == 0:
+            heartbeat.beat()
         model: Product | Warehouse | Supplier | InventorySnapshot
         key: tuple[object, ...]
         row_number = int(cast(int, row["row_number"]))
@@ -533,52 +626,13 @@ def _process_master_import(
             continue
         seen.add(key)
         db.add(model)
-    if (
-        db.scalar(select(ImportJob.status).where(ImportJob.id == job.id))
-        == ImportStatus.CANCELLED.value
-    ):
-        if attempt_id is not None:
-            finish_processing_attempt(
-                db,
-                attempt_id,
-                ImportStatus.CANCELLED.value,
-                datetime.now(UTC),
-                FailureCategory.CANCELLATION,
-            )
-        db.rollback()
+    # Discard pending records *before* recording the cancelled attempt; committing the
+    # attempt first would also commit the cancelled import's master-data rows.
+    if _is_cancelled(db, job.id):
+        _abandon_cancelled(db, job, attempt_id, started)
         return
-    for issue in errors:
-        db.add(
-            ImportError(
-                import_job_id=job.id,
-                row_number=issue.row_number,
-                field_name=issue.field_name,
-                error_code=issue.error_code,
-                message=issue.message,
-                raw_value=issue.raw_value,
-            )
-        )
-    job.total_rows = total
-    job.failed_rows = len(errors)
-    job.successful_rows = total - len(errors)
-    job.error_summary = {
-        "error_count": len(errors),
-        "codes": sorted({issue.error_code for issue in errors}),
-    }
-    job.status = ImportStatus.COMPLETED.value
-    job.completed_at = datetime.now(UTC)
-    if attempt_id is not None:
-        attempt = db.get(ImportProcessingAttempt, attempt_id)
-        if attempt is not None:
-            attempt.status = ImportStatus.COMPLETED.value
-            attempt.finished_at = job.completed_at
-    db.commit()
-    record_import_event(
-        db,
-        job,
-        ImportEventType.COMPLETED,
-        metadata={"total_rows": total, "failed_rows": len(errors)},
-    )
+    _add_import_errors(db, job, errors)
+    _complete_job(db, job, attempt_id, started, total, errors)
 
 
 def list_imports(
@@ -772,3 +826,72 @@ def import_statistics(db: Session, organization_id: uuid.UUID) -> dict[str, obje
             float(attempts[3]) if attempts[3] is not None else None
         ),
     }
+
+
+def fail_stale_imports(db: Session, stale_after: timedelta) -> int:
+    """Mark imports orphaned by a process restart as failed so they can be retried.
+
+    The in-process executor is not durable: a restart leaves jobs ``pending`` or
+    ``processing`` forever. Staleness is measured from ``updated_at``, which is bumped
+    when a job is queued, retried or started and refreshed by the processing heartbeat,
+    so jobs still running in another worker process are left alone.
+    """
+    cutoff = datetime.now(UTC) - stale_after
+    stale_jobs = list(
+        db.scalars(
+            select(ImportJob).where(
+                ImportJob.status.in_((ImportStatus.PENDING.value, ImportStatus.PROCESSING.value)),
+                ImportJob.updated_at < cutoff,
+            )
+        )
+    )
+    recovered = 0
+    for job in stale_jobs:
+        transitioned = cast(
+            CursorResult[Any],
+            db.execute(
+                update(ImportJob)
+                .where(ImportJob.id == job.id, ImportJob.status == job.status)
+                .values(
+                    status=ImportStatus.FAILED.value,
+                    completed_at=datetime.now(UTC),
+                    error_summary={
+                        "error_count": 1,
+                        "codes": ["processing_interrupted"],
+                        "message": "Import processing was interrupted; retry the import",
+                    },
+                )
+                .execution_options(synchronize_session=False)
+            ),
+        )
+        if transitioned.rowcount != 1:
+            db.rollback()
+            continue
+        db.execute(
+            update(ImportProcessingAttempt)
+            .where(
+                ImportProcessingAttempt.import_job_id == job.id,
+                ImportProcessingAttempt.status == ImportStatus.PROCESSING.value,
+            )
+            .values(
+                status=ImportStatus.FAILED.value,
+                finished_at=datetime.now(UTC),
+                failure_category=FailureCategory.PROCESSING_ERROR.value,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        db.refresh(job)
+        record_import_event(
+            db,
+            job,
+            ImportEventType.FAILED,
+            metadata={"failure_category": FailureCategory.PROCESSING_ERROR.value},
+        )
+        recovered += 1
+    if recovered:
+        logger.warning(
+            "Recovered interrupted imports",
+            extra={"event_name": "stale_imports_recovered", "recovered_jobs": recovered},
+        )
+    return recovered

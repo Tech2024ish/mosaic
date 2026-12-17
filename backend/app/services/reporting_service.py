@@ -35,6 +35,7 @@ from app.services.analytics_service import (
     top_products,
     warehouse_performance,
 )
+from app.services.csv_safety import spreadsheet_safe
 
 
 def report_period(date_from: date | None, date_to: date | None) -> ReportPeriod:
@@ -285,7 +286,9 @@ def inventory_report(
 
 def _csv_line(values: tuple[object, ...]) -> str:
     output = io.StringIO(newline="")
-    csv.writer(output, lineterminator="\n").writerow(values)
+    csv.writer(output, lineterminator="\n").writerow(
+        tuple(spreadsheet_safe(value) for value in values)
+    )
     return output.getvalue()
 
 
